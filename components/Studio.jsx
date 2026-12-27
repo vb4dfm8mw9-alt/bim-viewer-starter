@@ -5,7 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { ViewerEngine } from '@/lib/viewer-engine';
 import { kindOf, is3d, isShareableId, sharePath, fmtDate, safeFileName, isPdfName, isImageFile, issueStatus, nextIssueStatus, lectureErr, hashColor, peersFromPresence, isPdfComment, is2dComment, commentSurface, commentWhere, schemaGap, unitPos, ndcFromEvent, ndcToUnit, pageTurn, clampPdfZoom, pageUnitFromRotated, rotatedFromPageUnit, groupProjects, sampleBundle, hlabBundle, mergeLectureModels, mergeLectureDrawings, SAMPLE_PROJECT, HLAB_PROJECT, rowProject, fileKindLabel, lectureFileName, commentHotkeyBlocked, projectKey, projectNameOf, projectActivity, activityTitle, fileEventType, asActivityEvent, eventKind, PROJECTS_KEY, readNamedProjects, addNamedProject, pickProject } from '@/lib/format';
 import { paintPdfPage } from '@/lib/pdf-view';
-import { supabase, hasSupabase, BUCKET, PHOTO_BUCKET, DRAWING_BUCKET, APP_TITLE, publicUrl } from '@/lib/supabase';
+import { supabase, hasSupabase, BUCKET, PHOTO_BUCKET, DRAWING_BUCKET, APP_TITLE, signedUrl } from '@/lib/supabase';
 
 const AUTHOR_KEY = 'viewer-author';
 // 좁은 화면(폰)에선 패널이 뷰어를 덮으므로 한 번에 하나만 엽니다
@@ -125,7 +125,7 @@ function noteStatusGapMsg(already) {
   console.assert(!isShareableId('local-sample-pdf') && !isShareableId('local-sample-ifc'));
 }
 
-export default function Studio() {
+export default function Studio({ userEmail = '', onSignOut = null } = {}) {
   const params = useParams();
   const router = useRouter();
   const hostRef = useRef(null);
@@ -161,6 +161,8 @@ export default function Studio() {
   const eventsGapNotedRef = useRef(false);
   const statusOkRef = useRef(true);
   const statusGapNotedRef = useRef(false);
+  const pdfRetryRef = useRef('');
+  const photoRetryRef = useRef(null);
 
   const [ready, setReady] = useState(false);
   const [models, setModels] = useState([]);
@@ -445,6 +447,19 @@ export default function Studio() {
         stage.scrollTop = keep.y * stage.scrollHeight - stage.clientHeight / 2;
       } catch (err) {
         if (dead || err?.name === 'RenderingCancelledException') return;
+        // 서명 URL 이 만료됐을 수 있으니 한 번만 새로 발급해 다시 그립니다.
+        if (hasSupabase && drawing?.path && pdfRetryRef.current !== drawing.path) {
+          pdfRetryRef.current = drawing.path;
+          const fresh = await signedUrl(drawing.path, DRAWING_BUCKET, { force: true });
+          if (dead) return;
+          if (fresh) {
+            const next = { ...drawing, url: fresh };
+            drawingsAllRef.current = drawingsAllRef.current.map((row) => (row.id === drawing.id ? { ...row, url: fresh } : row));
+            setDrawings(drawingsAllRef.current);
+            setDrawing(next);
+            return;
+          }
+        }
         console.error(err);
         setPdfErr('이 파일은 열 수 없어요.');
       }
@@ -503,10 +518,19 @@ export default function Studio() {
       name: c.body || '사진',
       kind: 'photo',
       created_at: c.created_at,
-      url: c.photo_url || publicUrl(c.photo_path, PHOTO_BUCKET),
+      url: c.photo_url || '',
       path: c.photo_path,
       photo_path: c.photo_path,
       body: c.body,
+    }));
+  }
+
+  // 비공개 버킷(photos)의 코멘트 사진은 서명 URL 이 필요합니다. 한 번만 받아 photo_url 에 붙입니다.
+  async function withPhotoUrls(list) {
+    return Promise.all((list || []).map(async (c) => {
+      if (!c?.photo_path || c.photo_url) return c;
+      const url = await signedUrl(c.photo_path, PHOTO_BUCKET);
+      return url ? { ...c, photo_url: url } : c;
     }));
   }
 
@@ -562,7 +586,7 @@ export default function Studio() {
       setUploadStatus('목록을 불러오지 못했어요.');
       return local;
     }
-    const remote = (data || []).map((r) => ({ ...r, url: publicUrl(r.path) }));
+    const remote = await Promise.all((data || []).map(async (r) => ({ ...r, url: await signedUrl(r.path) })));
     return mergeLectureModels(remote);
   }
 
@@ -571,7 +595,7 @@ export default function Studio() {
     const remoteIds = ids.filter((id) => isShareableId(String(id)));
     if (!hasSupabase || !remoteIds.length) return local;
     const { data, error } = await supabase.from('drawings').select('*').in('model_id', remoteIds).order('created_at', { ascending: false });
-    const remote = error || !data ? [] : data.map((r) => ({ ...r, url: publicUrl(r.path, DRAWING_BUCKET) }));
+    const remote = error || !data ? [] : await Promise.all(data.map(async (r) => ({ ...r, url: await signedUrl(r.path, DRAWING_BUCKET) })));
     return mergeLectureDrawings([...remote, ...local.filter((l) => !remote.some((r) => r.id === l.id))]);
   }
 
@@ -581,7 +605,7 @@ export default function Studio() {
     if (!hasSupabase || !remoteIds.length) return ids.flatMap((id) => photosFromComments(localRef.current.comments[id] || []));
     const { data, error } = await supabase.from('comments').select('id, model_id, photo_path, created_at, body').in('model_id', remoteIds).not('photo_path', 'is', null);
     if (error || !data) return ids.flatMap((id) => photosFromComments(localRef.current.comments[id] || []));
-    return photosFromComments(data);
+    return photosFromComments(await withPhotoUrls(data));
   }
 
   async function loadAllDrawings(list) {
@@ -618,6 +642,8 @@ export default function Studio() {
     });
     const extra = locals.filter((c) => !list.some((r) => r.id === c.id) && String(c.body || '').trim() !== '4');
     list = extra.length ? [...list, ...extra] : list;
+    list = await withPhotoUrls(list);
+    if (seq !== commentsSeqRef.current) return;
     for (const id of ids) {
       const rows = localRef.current.comments[id];
       if (rows) localRef.current.comments[id] = rows.filter((c) => String(c.body || '').trim() !== '4');
@@ -642,13 +668,65 @@ export default function Studio() {
   }
 
   function commentPhotoUrl(c) {
-    if (c.photo_url) return c.photo_url;
-    if (c.photo_path) return publicUrl(c.photo_path, PHOTO_BUCKET);
-    return '';
+    return c.photo_url || '';
+  }
+
+  // 서명 URL 이 만료돼 사진이 안 나오면 한 번만 새로 발급해 목록·미리보기를 갱신합니다.
+  async function refreshCommentPhoto(c) {
+    if (!hasSupabase || !c?.photo_path) return;
+    const url = await signedUrl(c.photo_path, PHOTO_BUCKET, { force: true });
+    if (!url) return;
+    const same = (row) => row && row.photo_path === c.photo_path;
+    commentsRef.current = commentsRef.current.map((row) => (row.id === c.id ? { ...row, photo_url: url } : row));
+    setComments((list) => list.map((row) => (row.id === c.id ? { ...row, photo_url: url } : row)));
+    setPhotos((list) => list.map((p) => (same(p) ? { ...p, url } : p)));
+    setPreview((p) => (p && p.kind === 'photo' && p.path === c.photo_path ? { ...p, url } : p));
+  }
+
+  function retryPhotoOnce(c) {
+    if (!hasSupabase || !c?.photo_path) return;
+    if (!photoRetryRef.current) photoRetryRef.current = new Set();
+    const key = `comment:${c.id}`;
+    if (photoRetryRef.current.has(key)) return;
+    photoRetryRef.current.add(key);
+    refreshCommentPhoto(c);
+  }
+
+  async function retryPreviewPhoto() {
+    const p = preview;
+    if (!hasSupabase || !p?.path) return;
+    if (!photoRetryRef.current) photoRetryRef.current = new Set();
+    const key = `preview:${p.path}`;
+    if (photoRetryRef.current.has(key)) return;
+    photoRetryRef.current.add(key);
+    const url = await signedUrl(p.path, p.bucket || PHOTO_BUCKET, { force: true });
+    if (!url) return;
+    setPreview((cur) => (cur && cur.path === p.path ? { ...cur, url } : cur));
+    setPhotos((list) => list.map((row) => (row.photo_path === p.path ? { ...row, url } : row)));
+    commentsRef.current = commentsRef.current.map((row) => (row.photo_path === p.path ? { ...row, photo_url: url } : row));
+    setComments((list) => list.map((row) => (row.photo_path === p.path ? { ...row, photo_url: url } : row)));
+  }
+
+  // 모델 파일 서명 URL 이 만료돼 열지 못하면 한 번만 새로 받아 다시 엽니다.
+  async function openModelWithFreshUrl(eng, model) {
+    try {
+      await eng.open(model);
+      return model;
+    } catch (err) {
+      if (!hasSupabase || !model?.path || model.file) throw err;
+      const fresh = await signedUrl(model.path, BUCKET, { force: true });
+      if (!fresh) throw err;
+      const next = { ...model, url: fresh };
+      modelsRef.current = modelsRef.current.map((row) => (row.id === model.id ? { ...row, url: fresh } : row));
+      setModels(modelsRef.current);
+      await eng.open(next);
+      return next;
+    }
   }
 
   function openDrawing(d, page = 1, pin = true) {
     if (!d) return;
+    pdfRetryRef.current = '';
     setDrawing(d);
     setPdfPage(page);
     setPdfPages(1);
@@ -765,17 +843,18 @@ export default function Studio() {
       return;
     }
     if (file.role === 'photo') {
-      const url = file.url || (file.path ? publicUrl(file.path, PHOTO_BUCKET) : '');
-      if (url) setPreview({ kind: 'photo', url, name: file.name });
+      const url = file.url || (file.path ? await signedUrl(file.path, PHOTO_BUCKET) : '');
+      if (url) setPreview({ kind: 'photo', url, name: file.name, path: file.path || '', bucket: PHOTO_BUCKET });
       return;
     }
     setDrawing(null);
     setPending((p) => (p?.kind === 'pdf' ? null : p));
     setLoading(true);
     try {
-      const model = file.source || file;
+      let model = file.source || file;
       setView(model);
-      await eng.open(model);
+      model = await openModelWithFreshUrl(eng, model);
+      setView(model);
       eng.applySection(1);
       setExplode(0);
       setExplodeMode('vertical');
@@ -862,7 +941,7 @@ export default function Studio() {
       let m = list.find((x) => String(x.id) === String(id));
       if (!m && hasSupabase) {
         const { data } = await supabase.from('models').select('*').eq('id', id).maybeSingle();
-        if (data) m = { ...data, url: publicUrl(data.path) };
+        if (data) m = { ...data, url: await signedUrl(data.path) };
       }
       if (dead) return;
       if (!m) {
@@ -974,7 +1053,7 @@ export default function Studio() {
       setUploadStatus(lectureErr(ins.error.message));
       return;
     }
-    const m = { ...ins.data, url: publicUrl(path), project: ins.data.project || project };
+    const m = { ...ins.data, url: await signedUrl(path), project: ins.data.project || project };
     const list = await listModels();
     modelsRef.current = list.length ? list : [m, ...modelsRef.current.filter((row) => row.id !== m.id)];
     if (!modelsRef.current.some((row) => row.id === m.id)) modelsRef.current = [m, ...modelsRef.current];
@@ -1365,7 +1444,7 @@ export default function Studio() {
       setUploadStatus(lectureErr(ins.error.message));
       return;
     }
-    const row = { ...ins.data, url: publicUrl(path, DRAWING_BUCKET) };
+    const row = { ...ins.data, url: await signedUrl(path, DRAWING_BUCKET) };
     await writeEvent({ type: fileType, model_id: host.id, file_id: row.id, ref: row.id, author: author.trim(), name: file.name });
     setUploadStatus(noteEventsGap('도면을 올렸어요.'));
     await loadAllDrawings(modelsRef.current);
@@ -1540,6 +1619,12 @@ export default function Studio() {
         </label>
         <p className="app-bar-line">여러 명이 남긴 설계가 DB에 쌓인다</p>
         <p className={`mode${hasSupabase ? '' : ' local'}`}>{hasSupabase ? '연결됨' : '로컬'}</p>
+        {(userEmail || onSignOut) && (
+          <div className="app-user">
+            {userEmail && <span className="app-user-mail" title={userEmail}>{userEmail}</span>}
+            {onSignOut && <Btn className="app-signout" onClick={onSignOut}>로그아웃</Btn>}
+          </div>
+        )}
       </header>
       <div className="studio-body">
       <div className="stage" ref={stageRef} onDragOver={onOsFileOver} onDrop={onOsFileDrop}>
@@ -1990,8 +2075,8 @@ export default function Studio() {
                     </div>
                     <p className="text" onClick={() => focusMark(c, i)}>{c.body}</p>
                     {src && (
-                      <button type="button" className="thumb-btn" onClick={() => setPreview({ kind: 'photo', url: src, name: c.body })} aria-label="사진 크게 보기">
-                        <img className="thumb" src={src} alt="" />
+                      <button type="button" className="thumb-btn" onClick={() => setPreview({ kind: 'photo', url: src, name: c.body, path: c.photo_path || '', bucket: PHOTO_BUCKET })} aria-label="사진 크게 보기">
+                        <img className="thumb" src={src} alt="" onError={() => retryPhotoOnce(c)} />
                       </button>
                     )}
                   </div>
@@ -2061,7 +2146,7 @@ export default function Studio() {
               <h3>사진</h3>
               <Btn onClick={() => setPreview(null)}>닫기</Btn>
             </header>
-            <img className="lightbox-photo" src={preview.url} alt="" />
+            <img className="lightbox-photo" src={preview.url} alt="" onError={retryPreviewPhoto} />
           </div>
         </div>
       )}
